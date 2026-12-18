@@ -2,9 +2,11 @@ import './styles/main.css';
 
 import {
   BLITZ_INITIAL_SECONDS,
+  BLOCK_COLORS,
   BOMB_DEFUSE_BONUS,
   GAME_MODES,
   GAME_MODE_LIST,
+  GRAPHICS_OPTIONS,
   GRID_SIZE,
   INITIAL_BOOSTERS,
   MAX_BOOSTER_CHARGES,
@@ -47,7 +49,34 @@ import {
 import { SoundFX } from './game/sound.js';
 import { haptics } from './game/haptics.js';
 import { ParticleSystem } from './game/particles.js';
+import { buildParticleAtlas, installBlockSkins } from './game/blockSkins.js';
+import {
+  animateEl,
+  cancelCountUp,
+  countUp,
+  flashScreen,
+  onReducedMotionChange,
+  prefersReducedMotion,
+  replayClass,
+  richFx,
+  setLowGfx,
+} from './game/effects.js';
 import { setupNativeBridge } from './game/native.js';
+
+// Timing (ms). Input stays locked for CLEAR_LOCK_MS after a line clear, exactly as before.
+const CLEAR_LOCK_MS = 295;
+const LANDING_GLIDE_MS = 90;
+const RETURN_FLIGHT_MS = 200;
+const SCREEN_EXIT_MS = 160;
+const SCREEN_ENTER_CLEANUP_MS = 1100;
+const TRAY_STAGGER_MS = 70;
+const TRAY_ANIM_CLASSES = ['tray-drop', 'tray-flip', 'tray-spin', 'tray-pop', 'tray-return', 'tray-dead'];
+
+const BANNER_STYLES = {
+  gold: { top: '#fff7c2', mid: '#ffd23f', bottom: '#ff8a1f', depth: '#6b3300' },
+  aqua: { top: '#eafffb', mid: '#5eead4', bottom: '#3b82f6', depth: '#0b3a5c' },
+  magenta: { top: '#ffe4f3', mid: '#f472b6', bottom: '#c026d3', depth: '#4a0d4f' },
+};
 
 let settings = loadSettings();
 let bestScores = loadBestScores();
@@ -80,19 +109,27 @@ let isLevelComplete = false;
 let isPaused = false;
 let isClearing = false;
 let isHammerTargeting = false;
+let gameOverQueued = false;
+let gameOverStarted = false;
 let blitzIntervalId = null;
-let gameOverTimeoutId = null;
 let resetStatsArmedTimeout = null;
 
-// Drag & render optimization state
+// Drag, landing & render optimization state
 let dragState = null;
+let landingState = null;
 let cachedBoardMetrics = null;
 let snapRafId = null;
+let tiltRafId = null;
 let pendingDragCoords = null;
 let scoreRafId = null;
 let returnTimeoutId = null;
 let returningSlotIndex = null;
+let pendingClear = null;
 let lastComboDisplayed = 0;
+let lastBoosterCounts = null;
+let screenSwapTimer = null;
+let screenEnterCleanupTimer = null;
+let sequenceTimers = [];
 const modalCloseTimers = new WeakMap();
 const lastCellSignatures = Array.from({ length: GRID_SIZE }, () => Array(GRID_SIZE).fill(''));
 const lastCellBombs = Array.from({ length: GRID_SIZE }, () => Array(GRID_SIZE).fill(null));
@@ -102,6 +139,7 @@ const mainMenuScreen = document.getElementById('main-menu-screen');
 const gameScreen = document.getElementById('game-screen');
 const modeCardsContainer = document.getElementById('mode-cards-container');
 const fxCanvas = document.getElementById('fx-canvas');
+const fxFlashEl = document.getElementById('fx-flash');
 const boardGridEl = document.getElementById('board-grid');
 const boardContainerEl = document.getElementById('board-container');
 const floatingUiEl = document.getElementById('floating-ui');
@@ -118,7 +156,9 @@ const comboCountEl = document.getElementById('combo-count');
 const streakDotsEl = document.getElementById('streak-dots');
 const dragProxyEl = document.getElementById('drag-proxy');
 const dragProxyInnerEl = document.getElementById('drag-proxy-inner');
+const pieceDockEl = document.getElementById('piece-dock');
 const exitToastEl = document.getElementById('exit-toast');
+const slotEls = [0, 1, 2].map((i) => document.getElementById(`slot-${i}`));
 
 const rerollBtn = document.getElementById('reroll-btn');
 const rotateBtn = document.getElementById('rotate-btn');
@@ -134,9 +174,63 @@ const settingsModal = document.getElementById('settings-modal');
 const statsModal = document.getElementById('stats-modal');
 const levelClearModal = document.getElementById('level-clear-modal');
 const gameOverModal = document.getElementById('game-over-modal');
+const modalScoreEl = document.getElementById('modal-score');
+const modalBestEl = document.getElementById('modal-best');
+const newRecordBadgeEl = document.getElementById('new-record-badge');
+const levelClearScoreEl = document.getElementById('level-clear-score');
 
 const particles = new ParticleSystem(fxCanvas);
 const cellElements = [];
+
+/* ---------------------------------------------------------------------------
+ * Timers: one-shot sequences (game over, level clear) and the pending end of a
+ * line-clear / hammer animation, so restarts and menu exits can cancel them.
+ * ------------------------------------------------------------------------- */
+
+function scheduleSequence(fn, delayMs) {
+  const id = setTimeout(() => {
+    sequenceTimers = sequenceTimers.filter((t) => t !== id);
+    fn();
+  }, delayMs);
+  sequenceTimers.push(id);
+  return id;
+}
+
+function clearSequenceTimers() {
+  sequenceTimers.forEach((id) => clearTimeout(id));
+  sequenceTimers = [];
+}
+
+function setPendingClear(run, delayMs) {
+  flushPendingClear();
+  const entry = { run, id: null };
+  entry.id = setTimeout(() => {
+    if (pendingClear === entry) pendingClear = null;
+    run();
+  }, delayMs);
+  pendingClear = entry;
+}
+
+// Finish the in-flight clear animation right now (keeps game state consistent).
+function flushPendingClear() {
+  if (!pendingClear) return;
+  const { id, run } = pendingClear;
+  clearTimeout(id);
+  pendingClear = null;
+  run();
+}
+
+// Drop the in-flight clear completely (the game is being thrown away).
+function cancelPendingClear() {
+  if (!pendingClear) return;
+  clearTimeout(pendingClear.id);
+  pendingClear = null;
+  isClearing = false;
+}
+
+/* ---------------------------------------------------------------------------
+ * Modals & screens
+ * ------------------------------------------------------------------------- */
 
 function setModalVisible(modalEl, visible, immediate = false) {
   if (!modalEl) return;
@@ -176,13 +270,51 @@ function isModalVisible(modalEl) {
   );
 }
 
-function triggerScreenEnter(screenEl) {
-  if (!screenEl) return;
-  screenEl.classList.remove('screen-enter');
-  requestAnimationFrame(() => {
-    screenEl.classList.add('screen-enter');
-  });
+/**
+ * Swap screens: the outgoing screen fades/shrinks out, then the incoming one plays its
+ * staggered entrance (header drops in, board rises in 3D, tray pieces fall in).
+ */
+function setScreen(targetEl, otherEl) {
+  if (screenSwapTimer !== null) {
+    clearTimeout(screenSwapTimer);
+    screenSwapTimer = null;
+  }
+  if (screenEnterCleanupTimer !== null) {
+    clearTimeout(screenEnterCleanupTimer);
+    screenEnterCleanupTimer = null;
+  }
+  document.body.classList.toggle('in-game', targetEl === gameScreen);
+
+  const reveal = () => {
+    screenSwapTimer = null;
+    otherEl.classList.add('hidden');
+    otherEl.classList.remove('flex', 'screen-exit', 'screen-enter');
+    const wasVisible = !targetEl.classList.contains('hidden');
+    targetEl.classList.remove('hidden', 'screen-exit', 'screen-enter');
+    targetEl.classList.add('flex');
+    if (wasVisible) {
+      // Same screen again (e.g. restart): flush so the entrance replays
+      void targetEl.offsetWidth;
+    }
+    targetEl.classList.add('screen-enter');
+    screenEnterCleanupTimer = setTimeout(() => {
+      screenEnterCleanupTimer = null;
+      targetEl.classList.remove('screen-enter');
+    }, SCREEN_ENTER_CLEANUP_MS);
+  };
+
+  const outgoingVisible = !otherEl.classList.contains('hidden');
+  if (outgoingVisible && richFx()) {
+    otherEl.classList.add('screen-exit');
+    screenSwapTimer = setTimeout(reveal, SCREEN_EXIT_MS);
+  } else {
+    reveal();
+  }
 }
+
+/* ---------------------------------------------------------------------------
+ * Settings UI
+ * ------------------------------------------------------------------------- */
 
 function applyTheme(themeId) {
   const validTheme = THEMES[themeId] ? themeId : 'classic';
@@ -217,6 +349,23 @@ function syncHapticsUI() {
     pill.className = settings.hapticsEnabled
       ? 'px-3 py-1 rounded-full text-xs font-extrabold bg-emerald-500 text-white'
       : 'px-3 py-1 rounded-full text-xs font-extrabold bg-slate-600 text-slate-200';
+  }
+}
+
+function syncGraphicsUI() {
+  const low = settings.graphics === 'low';
+  document.body.classList.toggle('gfx-low', low);
+  setLowGfx(low);
+  particles.setLowQuality(low);
+  particles.setEnabled(!prefersReducedMotion());
+
+  const pill = document.getElementById('setting-graphics-pill');
+  if (pill) {
+    const option = GRAPHICS_OPTIONS[settings.graphics] || GRAPHICS_OPTIONS.high;
+    pill.textContent = option.label;
+    pill.className = low
+      ? 'px-3 py-1 rounded-full text-xs font-extrabold bg-sky-600 text-white'
+      : 'px-3 py-1 rounded-full text-xs font-extrabold bg-emerald-500 text-white';
   }
 }
 
@@ -296,10 +445,17 @@ function buildBoardDOM() {
   }
 }
 
+/* ---------------------------------------------------------------------------
+ * Main menu
+ * ------------------------------------------------------------------------- */
+
 function showMainMenu() {
+  finishLandingNow();
+  flushPendingClear();
   if (currentScreen === 'game') {
     persistCurrentState();
   }
+  clearSequenceTimers();
   stopBlitzTimer();
   cancelDragIfActive();
   setHammerTargeting(false);
@@ -309,12 +465,7 @@ function showMainMenu() {
   setModalVisible(gameOverModal, false, true);
   setModalVisible(levelClearModal, false, true);
 
-  gameScreen.classList.add('hidden');
-  gameScreen.classList.remove('flex', 'screen-enter');
-  mainMenuScreen.classList.remove('hidden');
-  mainMenuScreen.classList.add('flex');
-  triggerScreenEnter(mainMenuScreen);
-
+  setScreen(mainMenuScreen, gameScreen);
   renderMainMenuCards();
 }
 
@@ -328,8 +479,9 @@ function renderMainMenuCards() {
     const hasContinuableSave = Boolean(saved && !saved.isGameOver && !saved.isLevelComplete);
 
     const card = document.createElement('div');
-    card.className = 'menu-card-enter theme-panel border-2 rounded-2xl p-3.5 shadow-lg flex flex-col justify-between gap-2.5';
-    card.style.animationDelay = `${idx * 40}ms`;
+    card.className =
+      'mode-card menu-card-enter theme-panel border-2 rounded-2xl p-3.5 flex flex-col justify-between gap-2.5';
+    card.style.animationDelay = `${110 + idx * 65}ms`;
 
     const topRow = document.createElement('div');
     topRow.className = 'flex items-start justify-between gap-2.5';
@@ -338,9 +490,9 @@ function renderMainMenuCards() {
     infoWrap.className = 'flex items-center gap-3 min-w-0';
 
     const iconBox = document.createElement('div');
-    iconBox.className = `w-11 h-11 shrink-0 rounded-2xl bg-gradient-to-br ${mode.accent} flex items-center justify-center text-white text-lg shadow`;
+    iconBox.className = `icon-gloss w-11 h-11 shrink-0 rounded-2xl bg-gradient-to-br ${mode.accent} flex items-center justify-center text-white text-lg`;
     const iconEl = document.createElement('i');
-    iconEl.className = mode.icon;
+    iconEl.className = `${mode.icon} relative drop-shadow`;
     iconBox.appendChild(iconEl);
 
     const textWrap = document.createElement('div');
@@ -411,6 +563,10 @@ function renderMainMenuCards() {
   });
 }
 
+/* ---------------------------------------------------------------------------
+ * Mode HUD & timers
+ * ------------------------------------------------------------------------- */
+
 function stopBlitzTimer() {
   if (blitzIntervalId !== null) {
     clearInterval(blitzIntervalId);
@@ -437,9 +593,12 @@ function startBlitzTimerIfNeeded() {
     timeLeft = Math.max(0, timeLeft - 1);
     updateModeHUD();
     if (timeLeft <= 0) {
+      // A piece already released before the buzzer still counts (and may buy time).
+      finishLandingNow();
+      if (timeLeft > 0 || isGameOver) return;
       stopBlitzTimer();
       cancelDragIfActive();
-      triggerGameOver('WAKTU HABIS!', 'Waktu Time Blitz telah berakhir.', 'fa-solid fa-stopwatch');
+      beginGameOver('WAKTU HABIS!', 'Waktu Time Blitz telah berakhir.', 'fa-solid fa-stopwatch');
     }
   }, 1000);
 }
@@ -453,6 +612,8 @@ function formatTimer(seconds) {
 
 function updateModeHUD() {
   bestScores = loadBestScores();
+  let urgent = false;
+
   if (currentMode === 'adventure') {
     hudPillIcon.className = 'fa-solid fa-compass text-emerald-400 text-base shrink-0';
     hudPillLabel.textContent = 'Petualangan';
@@ -480,6 +641,7 @@ function updateModeHUD() {
       } else {
         modeStatusPill.classList.remove('border-rose-400', 'text-rose-200');
       }
+      urgent = timeLeft <= 10 && timeLeft > 0 && !isGameOver;
     } else if (currentMode === 'bomb') {
       let bombs = 0;
       let minBomb = Infinity;
@@ -501,31 +663,33 @@ function updateModeHUD() {
       } else {
         modeStatusPill.classList.remove('border-rose-400', 'text-rose-200');
       }
+      urgent = minBomb <= 2 && !isGameOver;
     } else {
       modeStatusPill.classList.add('hidden');
       modeStatusPill.classList.remove('flex');
     }
   }
+
+  modeStatusPill.classList.toggle('timer-urgent', urgent);
 }
 
-function startModeGame(modeId, continueSaved = false, explicitAdventureLevel = null) {
-  if (gameOverTimeoutId) {
-    clearTimeout(gameOverTimeoutId);
-    gameOverTimeoutId = null;
-  }
+/* ---------------------------------------------------------------------------
+ * Game start
+ * ------------------------------------------------------------------------- */
 
+function startModeGame(modeId, continueSaved = false, explicitAdventureLevel = null) {
+  finishLandingNow();
+  cancelPendingClear();
+  clearSequenceTimers();
   stopBlitzTimer();
   cancelDragIfActive();
   setHammerTargeting(false);
+  cancelCountUp(modalScoreEl);
+  cancelCountUp(levelClearScoreEl);
 
   currentMode = GAME_MODES[modeId] ? modeId : 'classic';
   currentScreen = 'game';
-
-  mainMenuScreen.classList.add('hidden');
-  mainMenuScreen.classList.remove('flex', 'screen-enter');
-  gameScreen.classList.remove('hidden');
-  gameScreen.classList.add('flex');
-  triggerScreenEnter(gameScreen);
+  setScreen(gameScreen, mainMenuScreen);
 
   setModalVisible(pauseModal, false, true);
   setModalVisible(gameOverModal, false, true);
@@ -533,7 +697,11 @@ function startModeGame(modeId, continueSaved = false, explicitAdventureLevel = n
 
   isPaused = false;
   isClearing = false;
+  gameOverQueued = false;
+  gameOverStarted = false;
   undoSnapshot = null;
+  floatingUiEl.innerHTML = '';
+  particles.clearAll();
 
   const saved = continueSaved ? loadModeSave(currentMode) : null;
   if (saved && !saved.isGameOver && !saved.isLevelComplete) {
@@ -593,32 +761,51 @@ function startModeGame(modeId, continueSaved = false, explicitAdventureLevel = n
     trayPieces = generateBalancedTray(board);
   }
 
+  if (scoreRafId !== null) {
+    cancelAnimationFrame(scoreRafId);
+    scoreRafId = null;
+  }
   currentScoreEl.textContent = score.toLocaleString('id-ID');
   updateModeHUD();
   updateComboUI();
-  updateBoostersUI();
+  updateBoostersUI({ silent: true });
   invalidateBoardDiffCache();
   renderBoard(null);
-  renderTray(!continueSaved);
+  playBoardIntro();
+  renderTray('drop', { baseDelay: 280 });
   persistCurrentState();
   startBlitzTimerIfNeeded();
   checkGameOverState();
+}
 
-  requestAnimationFrame(() => {
-    if (currentScreen === 'game') {
-      cachedBoardMetrics = computeBoardMetrics();
+// Blocks already on the board (Continue / Adventure presets) drop in as a wave.
+function playBoardIntro() {
+  if (!richFx()) return;
+  for (let r = 0; r < GRID_SIZE; r++) {
+    for (let c = 0; c < GRID_SIZE; c++) {
+      if (!board[r][c]) continue;
+      const el = cellElements[r][c];
+      el.style.animationDelay = `${170 + r * 34 + c * 10}ms`;
+      el.classList.add('cell-intro');
+      lastCellSignatures[r][c] = '';
     }
-  });
+  }
 }
 
 function invalidateBoardDiffCache() {
   for (let r = 0; r < GRID_SIZE; r++) {
     for (let c = 0; c < GRID_SIZE; c++) {
       lastCellSignatures[r][c] = '';
-      lastCellBombs[r][c] = null;
+      // undefined = "unknown": forces the next render to rewrite the badge, so a
+      // bomb left over from the previous game can never linger on an empty cell.
+      lastCellBombs[r][c] = undefined;
     }
   }
 }
+
+/* ---------------------------------------------------------------------------
+ * Board & tray rendering
+ * ------------------------------------------------------------------------- */
 
 function renderBoard(previewData = null) {
   for (let r = 0; r < GRID_SIZE; r++) {
@@ -665,14 +852,104 @@ function renderBoard(previewData = null) {
         if (bombVal === null) {
           el.textContent = '';
         } else {
-          el.innerHTML = `<span class="bomb-badge"><span class="bomb-pill">${bombVal}</span></span>`;
+          el.innerHTML = `<span class="bomb-badge"><span class="bomb-orb"><span class="bomb-fuse"></span><span class="bomb-num">${bombVal}</span></span></span>`;
         }
       }
     }
   }
 }
 
-function addScore(points) {
+/**
+ * Viewport rect of a board cell, from one bounding-rect read plus layout offsets
+ * (follows the board while it shakes, without forcing a layout per cell).
+ */
+function getCellRectFn() {
+  const gridRect = boardGridEl.getBoundingClientRect();
+  const layoutWidth = boardGridEl.offsetWidth || gridRect.width || 1;
+  const scale = gridRect.width / layoutWidth || 1;
+  // All layout reads happen here, once. The returned function is pure arithmetic, so callers
+  // can interleave it with class/style writes without forcing a layout per cell.
+  const m = getBoardLayerMetrics();
+  const originX = gridRect.left + (m.x0 - m.gridLeft) * scale;
+  const originY = gridRect.top + (m.y0 - m.gridTop) * scale;
+  const stepX = m.stepX * scale;
+  const stepY = m.stepY * scale;
+  const width = m.cellW * scale;
+  const height = m.cellH * scale;
+  return (r, c) => ({
+    left: originX + c * stepX,
+    top: originY + r * stepY,
+    width,
+    height,
+  });
+}
+
+/**
+ * One batch of layout reads describing the board grid in #floating-ui space (the board
+ * frame's padding box). Cells sit on a uniform grid, so any cell is x0 + c * stepX.
+ * Read this before writing classes in a frame to avoid forced synchronous layouts.
+ */
+function getBoardLayerMetrics() {
+  const first = cellElements[0][0];
+  const last = cellElements[GRID_SIZE - 1][GRID_SIZE - 1];
+  const p0 = cellPosInGrid(first);
+  const pN = cellPosInGrid(last);
+  const gridLeft = boardGridEl.offsetLeft;
+  const gridTop = boardGridEl.offsetTop;
+  return {
+    layerWidth: boardContainerEl.clientWidth,
+    layerHeight: boardContainerEl.clientHeight,
+    gridLeft,
+    gridTop,
+    gridWidth: boardGridEl.offsetWidth,
+    gridHeight: boardGridEl.offsetHeight,
+    cellW: first.offsetWidth,
+    cellH: first.offsetHeight,
+    stepX: (pN.x - p0.x) / (GRID_SIZE - 1),
+    stepY: (pN.y - p0.y) / (GRID_SIZE - 1),
+    x0: gridLeft + p0.x,
+    y0: gridTop + p0.y,
+  };
+}
+
+/**
+ * Cell offset relative to #board-grid. The grid's `contain: layout` makes it the cells'
+ * offsetParent (Chrome/WebView), so offsetLeft/Top are usually grid-relative already;
+ * the fallback keeps this right if that containment is ever removed.
+ */
+function cellPosInGrid(el) {
+  if (el.offsetParent === boardGridEl) {
+    return { x: el.offsetLeft, y: el.offsetTop };
+  }
+  return { x: el.offsetLeft - boardGridEl.offsetLeft, y: el.offsetTop - boardGridEl.offsetTop };
+}
+
+function bumpScore(big) {
+  if (big) {
+    animateEl(
+      currentScoreEl,
+      [
+        { transform: 'scale(1)', color: '#ffffff' },
+        { transform: 'scale(1.24)', color: '#ffe27a', offset: 0.25 },
+        { transform: 'scale(0.97)', color: '#fff3c0', offset: 0.6 },
+        { transform: 'scale(1)', color: '#ffffff' },
+      ],
+      { duration: 560, easing: 'ease-out' }
+    );
+  } else {
+    animateEl(
+      currentScoreEl,
+      [
+        { transform: 'scale(1)' },
+        { transform: 'scale(1.12)', offset: 0.35 },
+        { transform: 'scale(1)' },
+      ],
+      { duration: 300, easing: 'ease-out' }
+    );
+  }
+}
+
+function addScore(points, { big = false } = {}) {
   score += points;
   const best = updateBestScore(currentMode, score);
   bestScores[currentMode] = best;
@@ -680,8 +957,7 @@ function addScore(points) {
     bestScoreEl.textContent = best.toLocaleString('id-ID');
   }
 
-  currentScoreEl.classList.add('scale-110');
-  setTimeout(() => currentScoreEl.classList.remove('scale-110'), 130);
+  bumpScore(big);
 
   if (scoreRafId !== null) return;
 
@@ -701,28 +977,38 @@ function addScore(points) {
   scoreRafId = requestAnimationFrame(animateStep);
 }
 
-function spawnNewTray(animate = true) {
+function spawnNewTray(animation = 'drop') {
   trayPieces = generateBalancedTray(board);
-  renderTray(animate);
+  renderTray(animation);
   persistCurrentState();
   checkGameOverState();
 }
 
-function renderTray(animate = false) {
-  const slotsToAnimate = [];
+/**
+ * Render the 3 tray slots. `animation`: 'drop' (new pieces fall in), 'flip' (reroll),
+ * 'spin' (rotate booster), 'pop' (undo) or null.
+ */
+function renderTray(animation = null, { baseDelay = 0, slots = null } = {}) {
+  const animClass = animation ? `tray-${animation}` : null;
+  const toAnimate = [];
+
   for (let i = 0; i < 3; i++) {
-    const slotEl = document.getElementById(`slot-${i}`);
+    const slotEl = slotEls[i];
     slotEl.innerHTML = '';
     slotEl.style.opacity =
-      (dragState && dragState.slotIndex === i) || returningSlotIndex === i ? '0' : '1';
+      (dragState && dragState.slotIndex === i) ||
+      returningSlotIndex === i ||
+      (landingState && landingState.slotIndex === i)
+        ? '0'
+        : '1';
     slotEl.style.animationDelay = '';
-    slotEl.classList.remove('unplaceable', 'spawn-anim', 'slot-return-anim');
+    slotEl.classList.remove('unplaceable', ...TRAY_ANIM_CLASSES);
 
     const piece = trayPieces[i];
     if (!piece) continue;
 
-    if (animate) {
-      slotsToAnimate.push({ slotEl, delayMs: i * 55 });
+    if (animClass && (!slots || slots.includes(i))) {
+      toAnimate.push({ slotEl, delayMs: baseDelay + toAnimate.length * TRAY_STAGGER_MS });
     }
 
     if (!canPieceFitAnywhere(board, piece)) {
@@ -745,7 +1031,6 @@ function renderTray(animate = false) {
         const cell = document.createElement('div');
         if (piece.matrix[r][c] === 1) {
           cell.className = `jewel-block ${piece.color.cls}`;
-          cell.style.borderRadius = '4px';
         }
         pieceGrid.appendChild(cell);
       }
@@ -753,24 +1038,62 @@ function renderTray(animate = false) {
     slotEl.appendChild(pieceGrid);
   }
 
-  if (slotsToAnimate.length > 0) {
-    requestAnimationFrame(() => {
-      for (const { slotEl, delayMs } of slotsToAnimate) {
-        slotEl.style.animationDelay = `${delayMs}ms`;
-        slotEl.classList.add('spawn-anim');
-      }
-    });
+  if (toAnimate.length > 0) {
+    // One style flush so classes removed above can restart when re-added
+    void pieceDockEl.offsetWidth;
+    for (const { slotEl, delayMs } of toAnimate) {
+      slotEl.style.animationDelay = `${delayMs}ms`;
+      slotEl.classList.add(animClass);
+    }
   }
 }
 
+/**
+ * Board geometry in viewport space for drag snapping. Uses the layout offset chain, which
+ * ignores CSS transforms, so snapping stays exact while the screen-entrance / shake
+ * animations transform the board. Recomputed at the start of every drag.
+ */
 function computeBoardMetrics() {
-  const rect = boardGridEl.getBoundingClientRect();
-  const width = rect.width > 0 ? rect.width : 320;
-  const cellStep = width / GRID_SIZE;
-  const firstCellRect = cellElements[0]?.[0]?.getBoundingClientRect();
-  const cellSize = firstCellRect && firstCellRect.width > 0 ? firstCellRect.width : cellStep - 4;
-  const gap = Math.max(2, (width - cellSize * GRID_SIZE) / (GRID_SIZE - 1));
-  return { rect, cellStep, cellSize, gap };
+  let left = 0;
+  let top = 0;
+  let node = boardGridEl;
+  while (node) {
+    left += node.offsetLeft;
+    top += node.offsetTop;
+    const parent = node.offsetParent;
+    if (parent) {
+      left += parent.clientLeft;
+      top += parent.clientTop;
+    }
+    node = parent;
+  }
+  left -= window.scrollX || 0;
+  top -= window.scrollY || 0;
+
+  const width = boardGridEl.offsetWidth > 0 ? boardGridEl.offsetWidth : 320;
+  const height = boardGridEl.offsetHeight > 0 ? boardGridEl.offsetHeight : width;
+  const firstCell = cellElements[0]?.[0];
+  const cellSize =
+    firstCell && firstCell.offsetWidth > 0 ? firstCell.offsetWidth : width / GRID_SIZE - 4;
+  const gap = Math.max(0, (width - cellSize * GRID_SIZE) / (GRID_SIZE - 1));
+  const cellStep = cellSize + gap;
+  return {
+    rect: { left, top, right: left + width, bottom: top + height, width, height },
+    cellStep,
+    cellSize,
+    gap,
+  };
+}
+
+/* ---------------------------------------------------------------------------
+ * Drag & drop
+ * ------------------------------------------------------------------------- */
+
+function resetDragProxy() {
+  dragProxyEl.classList.remove('is-returning', 'is-landing');
+  dragProxyEl.style.display = 'none';
+  dragProxyEl.style.opacity = '1';
+  dragProxyEl.style.transform = 'translate3d(-9999px, -9999px, 0)';
 }
 
 function cancelReturnAnimation() {
@@ -779,7 +1102,7 @@ function cancelReturnAnimation() {
     returnTimeoutId = null;
   }
   if (returningSlotIndex !== null) {
-    const prevSlot = document.getElementById(`slot-${returningSlotIndex}`);
+    const prevSlot = slotEls[returningSlotIndex];
     if (prevSlot) prevSlot.style.opacity = '1';
     returningSlotIndex = null;
   }
@@ -787,32 +1110,59 @@ function cancelReturnAnimation() {
   dragProxyEl.style.opacity = '1';
 }
 
+function stopTiltLoop() {
+  if (tiltRafId !== null) {
+    cancelAnimationFrame(tiltRafId);
+    tiltRafId = null;
+  }
+}
+
 function cancelDragIfActive() {
+  finishLandingNow();
   cancelReturnAnimation();
+  stopTiltLoop();
   if (snapRafId !== null) {
     cancelAnimationFrame(snapRafId);
     snapRafId = null;
   }
   pendingDragCoords = null;
   if (dragState) {
-    const slotEl = document.getElementById(`slot-${dragState.slotIndex}`);
+    const slotEl = slotEls[dragState.slotIndex];
     if (slotEl) slotEl.style.opacity = '1';
     dragState = null;
+    renderBoard(null);
   }
-  dragProxyEl.style.display = 'none';
-  dragProxyEl.style.transform = 'translate3d(-9999px, -9999px, 0)';
+  resetDragProxy();
+}
+
+function applyProxyTransform() {
+  if (!dragState) return;
+  const { leftX, topY, tilt } = dragState;
+  const rotate = Math.abs(tilt) > 0.05 ? ` rotate(${tilt.toFixed(2)}deg)` : '';
+  dragProxyEl.style.transform = `translate3d(${leftX}px, ${topY}px, 0)${rotate}`;
+}
+
+// Lean the held piece a few degrees in the direction it is being swung.
+function startTiltLoop() {
+  if (!richFx() || tiltRafId !== null) return;
+  const step = () => {
+    tiltRafId = null;
+    if (!dragState) return;
+    const ds = dragState;
+    ds.velX *= 0.8;
+    const target = Math.max(-5, Math.min(5, ds.velX * 0.6));
+    ds.tilt += (target - ds.tilt) * 0.3;
+    applyProxyTransform();
+    tiltRafId = requestAnimationFrame(step);
+  };
+  tiltRafId = requestAnimationFrame(step);
 }
 
 function startDrag(slotIndex, clientX, clientY, isTouch, touchId = null) {
-  if (
-    currentScreen !== 'game' ||
-    isClearing ||
-    isGameOver ||
-    isLevelComplete ||
-    isPaused ||
-    isHammerTargeting ||
-    dragState
-  ) {
+  if (currentScreen !== 'game' || dragState) return;
+  // Touching the tray while a piece is still gliding in lands it immediately
+  finishLandingNow();
+  if (isClearing || isGameOver || isLevelComplete || isPaused || isHammerTargeting) {
     return;
   }
 
@@ -823,9 +1173,7 @@ function startDrag(slotIndex, clientX, clientY, isTouch, touchId = null) {
   sfx.pickup();
   haptics.pickup();
 
-  if (!cachedBoardMetrics || cachedBoardMetrics.rect.width <= 0) {
-    cachedBoardMetrics = computeBoardMetrics();
-  }
+  cachedBoardMetrics = computeBoardMetrics();
   const { cellStep, cellSize, gap } = cachedBoardMetrics;
   const rows = piece.matrix.length;
   const cols = piece.matrix[0].length;
@@ -848,14 +1196,14 @@ function startDrag(slotIndex, clientX, clientY, isTouch, touchId = null) {
     }
   }
   dragProxyInnerEl.appendChild(frag);
+  dragProxyEl.classList.remove('is-returning', 'is-landing');
   dragProxyEl.style.opacity = '1';
   dragProxyEl.style.display = 'block';
 
   const proxyWidth = cols * cellSize + Math.max(0, cols - 1) * gap;
   const proxyHeight = rows * cellSize + Math.max(0, rows - 1) * gap;
 
-  const slotEl = document.getElementById(`slot-${slotIndex}`);
-  slotEl.style.opacity = '0';
+  slotEls[slotIndex].style.opacity = '0';
 
   dragState = {
     slotIndex,
@@ -867,9 +1215,15 @@ function startDrag(slotIndex, clientX, clientY, isTouch, touchId = null) {
     touchId,
     targetR: null,
     targetC: null,
+    leftX: 0,
+    topY: 0,
+    lastLeft: null,
+    velX: 0,
+    tilt: 0,
   };
 
   moveDrag(clientX, clientY);
+  startTiltLoop();
   requestAnimationFrame(() => {
     dragProxyInnerEl.classList.remove('is-picking');
   });
@@ -948,15 +1302,22 @@ function updateDragSnapPreview(coords) {
 function moveDrag(clientX, clientY) {
   if (!dragState) return;
 
-  const { proxyWidth, proxyHeight, isTouch } = dragState;
-  const verticalLift = isTouch ? 85 : 35;
+  const ds = dragState;
+  const verticalLift = ds.isTouch ? 85 : 35;
   const centerX = clientX;
   const centerY = clientY - verticalLift;
-  const leftX = centerX - proxyWidth / 2;
-  const topY = centerY - proxyHeight / 2;
+  const leftX = centerX - ds.proxyWidth / 2;
+  const topY = centerY - ds.proxyHeight / 2;
+
+  if (ds.lastLeft !== null) {
+    ds.velX = ds.velX * 0.5 + (leftX - ds.lastLeft) * 0.5;
+  }
+  ds.lastLeft = leftX;
+  ds.leftX = leftX;
+  ds.topY = topY;
 
   // Immediate GPU-composited translation (0ms layout reflow)
-  dragProxyEl.style.transform = `translate3d(${leftX}px, ${topY}px, 0)`;
+  applyProxyTransform();
 
   pendingDragCoords = { leftX, topY, centerX, centerY };
   if (snapRafId === null) {
@@ -980,16 +1341,14 @@ function endDrag() {
     updateDragSnapPreview(pendingDragCoords);
     pendingDragCoords = null;
   }
+  stopTiltLoop();
 
   const { slotIndex, piece, proxyWidth, proxyHeight, targetR, targetC } = dragState;
-  const slotEl = document.getElementById(`slot-${slotIndex}`);
+  const slotEl = slotEls[slotIndex];
   dragState = null;
 
   if (targetR !== null && targetC !== null && canPieceFitAt(board, piece, targetR, targetC)) {
-    dragProxyEl.style.display = 'none';
-    dragProxyEl.style.transform = 'translate3d(-9999px, -9999px, 0)';
-    slotEl.style.opacity = '1';
-    placePieceOnBoard(slotIndex, piece, targetR, targetC);
+    beginLanding(slotIndex, piece, targetR, targetC);
     return;
   }
 
@@ -1011,16 +1370,60 @@ function endDrag() {
   returnTimeoutId = setTimeout(() => {
     returnTimeoutId = null;
     returningSlotIndex = null;
-    dragProxyEl.classList.remove('is-returning');
-    dragProxyEl.style.display = 'none';
-    dragProxyEl.style.opacity = '1';
-    dragProxyEl.style.transform = 'translate3d(-9999px, -9999px, 0)';
+    resetDragProxy();
     slotEl.style.opacity = '1';
-    slotEl.classList.remove('slot-return-anim');
-    requestAnimationFrame(() => {
-      slotEl.classList.add('slot-return-anim');
-    });
-  }, 170);
+    replayClass(slotEl, 'tray-return', TRAY_ANIM_CLASSES);
+  }, RETURN_FLIGHT_MS);
+}
+
+/**
+ * Valid drop: the held piece glides into its exact socket, then lands on the board.
+ * Anything that needs a settled board calls finishLandingNow() first.
+ */
+function beginLanding(slotIndex, piece, targetR, targetC) {
+  // Own copy: the rotate booster mutates tray piece matrices in place
+  const landingPiece = {
+    ...piece,
+    matrix: piece.matrix.map((row) => row.slice()),
+    color: { ...piece.color },
+  };
+
+  if (prefersReducedMotion()) {
+    resetDragProxy();
+    placePieceOnBoard(slotIndex, landingPiece, targetR, targetC);
+    return;
+  }
+
+  const cellRect = cellElements[targetR][targetC].getBoundingClientRect();
+  dragProxyEl.classList.add('is-landing');
+  dragProxyEl.style.transform = `translate3d(${cellRect.left}px, ${cellRect.top}px, 0)`;
+
+  landingState = {
+    slotIndex,
+    piece: landingPiece,
+    targetR,
+    targetC,
+    timer: setTimeout(finishLandingNow, LANDING_GLIDE_MS),
+  };
+}
+
+function finishLandingNow() {
+  if (!landingState) return;
+  const { slotIndex, piece, targetR, targetC, timer } = landingState;
+  clearTimeout(timer);
+  landingState = null;
+  resetDragProxy();
+
+  if (
+    currentScreen !== 'game' ||
+    !trayPieces[slotIndex] ||
+    !canPieceFitAt(board, piece, targetR, targetC)
+  ) {
+    slotEls[slotIndex].style.opacity = '1';
+    renderBoard(null);
+    return;
+  }
+  placePieceOnBoard(slotIndex, piece, targetR, targetC);
 }
 
 function findTrackedTouch(touchList, touchId) {
@@ -1033,7 +1436,7 @@ function findTrackedTouch(touchList, touchId) {
 }
 
 for (let i = 0; i < 3; i++) {
-  const slotEl = document.getElementById(`slot-${i}`);
+  const slotEl = slotEls[i];
 
   slotEl.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
@@ -1086,44 +1489,85 @@ window.addEventListener('touchcancel', (e) => {
   }
 });
 
-function triggerBoardShake() {
-  boardContainerEl.classList.remove('shake-board');
-  requestAnimationFrame(() => {
-    boardContainerEl.classList.add('shake-board');
-  });
+/* ---------------------------------------------------------------------------
+ * Board FX
+ * ------------------------------------------------------------------------- */
+
+function shakeBoard(strong = false) {
+  if (prefersReducedMotion()) return;
+  const a = strong ? 1 : 0.55;
+  const k = (x, y, r = 0) =>
+    `translate3d(${(x * a).toFixed(1)}px, ${(y * a).toFixed(1)}px, 0) rotate(${(r * a).toFixed(2)}deg)`;
+  animateEl(
+    boardContainerEl,
+    [
+      { transform: k(0, 0) },
+      { transform: k(-3, 2, -0.3), offset: 0.1 },
+      { transform: k(5, -3, 0.4), offset: 0.22 },
+      { transform: k(-6, 3, -0.45), offset: 0.36 },
+      { transform: k(5, -2, 0.35), offset: 0.5 },
+      { transform: k(-3, 2, -0.2), offset: 0.66 },
+      { transform: k(2, -1, 0.1), offset: 0.82 },
+      { transform: k(0, 0) },
+    ],
+    { duration: strong ? 440 : 320, easing: 'linear' }
+  );
 }
 
-function spawnLineBeams(clearingRows, clearingCols) {
-  const gridLeft = boardGridEl.offsetLeft;
-  const gridTop = boardGridEl.offsetTop;
-  const gridWidth = boardGridEl.offsetWidth;
-  const gridHeight = boardGridEl.offsetHeight;
+// Beams sweep outward from where the piece landed. `m` comes from getBoardLayerMetrics(),
+// read before any writes this frame, so building the beams never forces a layout.
+function spawnLineBeams(clearingRows, clearingCols, originCol, originRow, m) {
+  const fragment = document.createDocumentFragment();
+  const beams = [];
+  // Origin inside a beam = the piece centre, relative to the beam's own top-left corner
+  const originX = (m.x0 - m.gridLeft + originCol * m.stepX + m.cellW / 2).toFixed(1);
+  const originY = (m.y0 - m.gridTop + originRow * m.stepY + m.cellH / 2).toFixed(1);
 
   clearingRows.forEach((r) => {
-    const sampleCell = cellElements[r]?.[0];
-    if (!sampleCell) return;
     const beam = document.createElement('div');
     beam.className = 'line-beam line-beam-row';
-    beam.style.left = `${gridLeft}px`;
-    beam.style.top = `${sampleCell.offsetTop}px`;
-    beam.style.width = `${gridWidth}px`;
-    beam.style.height = `${sampleCell.offsetHeight}px`;
-    floatingUiEl.appendChild(beam);
-    setTimeout(() => beam.remove(), 280);
+    beam.style.left = `${m.gridLeft}px`;
+    beam.style.top = `${(m.y0 + r * m.stepY).toFixed(1)}px`;
+    beam.style.width = `${m.gridWidth}px`;
+    beam.style.height = `${m.cellH}px`;
+    beam.style.transformOrigin = `${originX}px 50%`;
+    fragment.appendChild(beam);
+    beams.push(beam);
   });
 
   clearingCols.forEach((c) => {
-    const sampleCell = cellElements[0]?.[c];
-    if (!sampleCell) return;
     const beam = document.createElement('div');
     beam.className = 'line-beam line-beam-col';
-    beam.style.left = `${sampleCell.offsetLeft}px`;
-    beam.style.top = `${gridTop}px`;
-    beam.style.width = `${sampleCell.offsetWidth}px`;
-    beam.style.height = `${gridHeight}px`;
-    floatingUiEl.appendChild(beam);
-    setTimeout(() => beam.remove(), 280);
+    beam.style.left = `${(m.x0 + c * m.stepX).toFixed(1)}px`;
+    beam.style.top = `${m.gridTop}px`;
+    beam.style.width = `${m.cellW}px`;
+    beam.style.height = `${m.gridHeight}px`;
+    beam.style.transformOrigin = `50% ${originY}px`;
+    fragment.appendChild(beam);
+    beams.push(beam);
   });
+
+  if (beams.length === 0) return;
+  floatingUiEl.appendChild(fragment);
+  setTimeout(() => beams.forEach((beam) => beam.remove()), 320);
+}
+
+// Little dust puffs under the bottom edge of a piece that just landed.
+function spawnLandingDust(piece, startR, startC, rectOf) {
+  const rows = piece.matrix.length;
+  const cols = piece.matrix[0].length;
+  for (let c = 0; c < cols; c++) {
+    for (let r = rows - 1; r >= 0; r--) {
+      if (piece.matrix[r][c] === 1) {
+        const rect = rectOf(startR + r, startC + c);
+        particles.spawnDust(rect.left + rect.width / 2, rect.top + rect.height - 2, {
+          count: 2,
+          delay: 0.03,
+        });
+        break;
+      }
+    }
+  }
 }
 
 function captureUndoSnapshot() {
@@ -1140,6 +1584,10 @@ function captureUndoSnapshot() {
   };
 }
 
+/* ---------------------------------------------------------------------------
+ * Placement & line clears
+ * ------------------------------------------------------------------------- */
+
 function placePieceOnBoard(slotIndex, piece, startR, startC) {
   captureUndoSnapshot();
 
@@ -1147,11 +1595,13 @@ function placePieceOnBoard(slotIndex, piece, startR, startC) {
   haptics.place();
   movesCount++;
 
+  const rows = piece.matrix.length;
+  const cols = piece.matrix[0].length;
   let blocksPlacedCount = 0;
   const newlyPlacedCoords = [];
 
-  for (let r = 0; r < piece.matrix.length; r++) {
-    for (let c = 0; c < piece.matrix[0].length; c++) {
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
       if (piece.matrix[r][c] === 1) {
         board[startR + r][startC + c] = { ...piece.color };
         blocksPlacedCount++;
@@ -1162,20 +1612,34 @@ function placePieceOnBoard(slotIndex, piece, startR, startC) {
 
   trayPieces[slotIndex] = null;
 
+  // Layout reads first (one batch), DOM writes after: keeps this frame free of forced layouts
+  const metrics = getBoardLayerMetrics();
+  const rectOf = getCellRectFn();
+
+  // Empty the slot now so the placed piece never flashes back in the tray during a clear
+  const placedSlotEl = slotEls[slotIndex];
+  placedSlotEl.innerHTML = '';
+  placedSlotEl.style.opacity = '1';
+  placedSlotEl.classList.remove('unplaceable', ...TRAY_ANIM_CLASSES);
+
   const { clearingRows, clearingCols } = simulateLinesToClear(board, null, 0, 0);
   const totalLinesCleared = clearingRows.size + clearingCols.size;
 
   renderBoard(null);
   newlyPlacedCoords.forEach(([r, c]) => {
-    cellElements[r][c].classList.add('just-placed');
+    const el = cellElements[r][c];
+    el.style.animationDelay = `${Math.min((r - startR + (c - startC)) * 14, 84)}ms`;
+    el.classList.add('just-placed');
     lastCellSignatures[r][c] = '';
   });
 
-  const anchorCell = cellElements[startR][startC];
-  const anchorRect = anchorCell.getBoundingClientRect();
-  const boardRect = boardContainerEl.getBoundingClientRect();
-  const relX = anchorRect.left - boardRect.left + anchorRect.width;
-  const relY = anchorRect.top - boardRect.top;
+  spawnLandingDust(piece, startR, startC, rectOf);
+
+  // Piece centre (board cells, may be fractional) and floating-text anchor (board px)
+  const centerR = startR + (rows - 1) / 2;
+  const centerC = startC + (cols - 1) / 2;
+  const relX = metrics.x0 + centerC * metrics.stepX + metrics.cellW / 2;
+  const relY = metrics.y0 + startR * metrics.stepY;
 
   if (totalLinesCleared > 0) {
     comboCount++;
@@ -1226,32 +1690,98 @@ function placePieceOnBoard(slotIndex, piece, startR, startC) {
       setTimeout(() => sfx.defuse(), 100);
     }
 
-    if (totalLinesCleared >= 2 || comboCount >= 2) {
-      triggerBoardShake();
+    const rich = richFx();
+    const isBigClear = totalLinesCleared >= 3 || comboCount >= 5 || isBoardEmpty;
+    const isMediumClear = totalLinesCleared >= 2 || comboCount >= 2;
+
+    if (isBigClear) {
+      shakeBoard(true);
+    } else if (isMediumClear) {
+      shakeBoard(false);
     }
 
-    spawnLineBeams(clearingRows, clearingCols);
+    spawnLineBeams(clearingRows, clearingCols, centerC, centerR, metrics);
 
+    // Flash wave spreading from the piece, then each block shatters into shards
     cellsToClear.forEach(({ r, c, color }) => {
       const el = cellElements[r][c];
-      const waveDelay = Math.min((Math.abs(r - startR) + Math.abs(c - startC)) * 14, 90);
+      const dist = Math.abs(r - centerR) + Math.abs(c - centerC);
+      const waveDelay = Math.min(Math.round(dist * 12), 70);
+      el.classList.remove('just-placed');
       el.style.animationDelay = `${waveDelay}ms`;
       el.classList.add('clearing-cell');
       el.textContent = '';
       lastCellSignatures[r][c] = '';
       lastCellBombs[r][c] = null;
-      const rect = el.getBoundingClientRect();
-      particles.spawnCellParticles(rect, color ? color.hex : piece.color.hex);
+
+      const info = color || piece.color;
+      const rect = rectOf(r, c);
+      particles.spawnFlash(rect, { delay: waveDelay / 1000 });
+      particles.spawnShatter(rect, info.cls, info.hex, {
+        delay: (waveDelay + 55) / 1000,
+        power: isBigClear ? 1.15 : 1,
+      });
+      if (color && typeof color.bomb === 'number') {
+        particles.spawnBurst(rect.left + rect.width / 2, rect.top + rect.height / 2, 'gold', 12, {
+          delay: (waveDelay + 40) / 1000,
+          speed: 300,
+        });
+      }
     });
 
-    addScore(totalPoints);
+    const firstRect = rectOf(startR, startC);
+    const lastRect = rectOf(startR + rows - 1, startC + cols - 1);
+    const cx = (firstRect.left + lastRect.left + lastRect.width) / 2;
+    const cy = (firstRect.top + lastRect.top + lastRect.height) / 2;
+    const boardSpan = metrics.gridWidth || 320;
+
+    if (rich && (isMediumClear || isBigClear)) {
+      particles.spawnRing(cx, cy, {
+        radius: boardSpan * (isBigClear ? 0.75 : 0.55),
+        life: 0.5,
+        width: isBigClear ? 7 : 5,
+        color: '#fff3c4',
+      });
+    }
+    if (isBigClear) {
+      flashScreen(fxFlashEl, isBoardEmpty ? 0.38 : 0.24);
+      if (rich) {
+        particles.spawnRing(cx, cy, {
+          radius: boardSpan * 0.95,
+          life: 0.62,
+          width: 3,
+          delay: 0.08,
+          color: '#ffd23f',
+          alpha: 0.7,
+        });
+      }
+    }
+    if (isBoardEmpty) {
+      // Grid edges from the pre-read geometry (no layout read after this frame's writes)
+      const topLeft = rectOf(0, 0);
+      const bottomRight = rectOf(GRID_SIZE - 1, GRID_SIZE - 1);
+      const gridLeftPx = topLeft.left;
+      const gridRightPx = bottomRight.left + bottomRight.width;
+      const gridBottomPx = bottomRight.top + bottomRight.height;
+      const gridWidthPx = gridRightPx - gridLeftPx;
+      particles.spawnConfetti(gridLeftPx + gridWidthPx * 0.2, gridBottomPx, {
+        count: 45,
+        delay: 0.15,
+      });
+      particles.spawnConfetti(gridRightPx - gridWidthPx * 0.2, gridBottomPx, {
+        count: 45,
+        delay: 0.15,
+      });
+    }
+
+    addScore(totalPoints, { big: true });
     const floatLabel =
       currentMode === 'blitz'
         ? `+${totalPoints} • +${totalLinesCleared * 3}d`
         : defusedBombs > 0
           ? `+${totalPoints} DEFUSE!`
           : `+${totalPoints}`;
-    showFloatingScore(floatLabel, relX, relY, true);
+    showFloatingScore(floatLabel, relX, relY, true, metrics);
     showAnnouncementBanner(totalLinesCleared, comboCount, isBoardEmpty);
 
     if (isBoardEmpty) {
@@ -1267,14 +1797,14 @@ function placePieceOnBoard(slotIndex, piece, startR, startC) {
     updateModeHUD();
     persistCurrentState();
 
-    setTimeout(() => {
+    setPendingClear(() => {
       isClearing = false;
       renderBoard(null);
       finishMoveModeLifecycle();
-    }, 295);
+    }, CLEAR_LOCK_MS);
   } else {
     addScore(blocksPlacedCount);
-    showFloatingScore(`+${blocksPlacedCount}`, relX, relY, false);
+    showFloatingScore(`+${blocksPlacedCount}`, relX, relY, false, metrics);
 
     if (comboCount > 0) {
       movesSinceLastClear++;
@@ -1293,6 +1823,8 @@ function placePieceOnBoard(slotIndex, piece, startR, startC) {
 function finishMoveModeLifecycle() {
   if (currentMode === 'adventure' && linesClearedInRun >= targetLines) {
     isLevelComplete = true;
+    cancelDragIfActive();
+    setHammerTargeting(false);
     recordAdventureProgress(currentLevel + 1);
     clearModeSave('adventure');
     sfx.levelWin();
@@ -1301,20 +1833,28 @@ function finishMoveModeLifecycle() {
     document.getElementById('level-clear-title').textContent = `STAGE ${currentLevel} SELESAI!`;
     document.getElementById('level-clear-subtitle').textContent =
       `"${currentLevelTitle}" ditaklukkan! Siap ke Stage ${currentLevel + 1}?`;
-    document.getElementById('level-clear-score').textContent = score.toLocaleString('id-ID');
-    setModalVisible(levelClearModal, true);
+    celebrateLevelClear();
     return;
   }
 
   if (currentMode === 'bomb') {
     const { exploded } = tickBombsOnBoard(board);
     if (exploded) {
+      isGameOver = true;
+      gameOverQueued = true;
+      cancelDragIfActive();
       renderBoard(null);
       updateModeHUD();
-      triggerGameOver(
-        'BOM MELEDAK!',
-        'Salah satu bom mencapai hitungan 0 sebelum dihancurkan.',
-        'fa-solid fa-bomb'
+      persistCurrentState();
+      playBombExplosion();
+      scheduleSequence(
+        () =>
+          beginGameOver(
+            'BOM MELEDAK!',
+            'Salah satu bom mencapai hitungan 0 sebelum dihancurkan.',
+            'fa-solid fa-bomb'
+          ),
+        richFx() ? 420 : 150
       );
       return;
     }
@@ -1325,25 +1865,67 @@ function finishMoveModeLifecycle() {
   updateModeHUD();
 
   if (trayPieces.every((p) => p === null)) {
-    spawnNewTray(true);
+    spawnNewTray('drop');
   } else {
-    renderTray(false);
+    renderTray();
     persistCurrentState();
     checkGameOverState();
   }
 }
+
+function playBombExplosion() {
+  const rectOf = getCellRectFn();
+  const rich = richFx();
+  for (let r = 0; r < GRID_SIZE; r++) {
+    for (let c = 0; c < GRID_SIZE; c++) {
+      const cell = board[r][c];
+      if (!cell || cell.bomb !== 0) continue;
+      const el = cellElements[r][c];
+      const rect = rectOf(r, c);
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      el.classList.add('clearing-cell');
+      el.textContent = '';
+      lastCellSignatures[r][c] = '';
+      lastCellBombs[r][c] = null;
+      particles.spawnFlash(rect, { life: 0.3 });
+      particles.spawnShatter(rect, cell.cls, cell.hex, { power: 1.5 });
+      particles.spawnBurst(cx, cy, 'gold', 22, { speed: 420, size: 22, life: 0.6 });
+      if (rich) {
+        particles.spawnRing(cx, cy, { radius: 200, width: 8, life: 0.55, color: '#ffb347' });
+      }
+    }
+  }
+  sfx.hammer();
+  shakeBoard(true);
+  flashScreen(fxFlashEl, 0.45, 460);
+}
+
+/* ---------------------------------------------------------------------------
+ * Hammer booster
+ * ------------------------------------------------------------------------- */
 
 function setHammerTargeting(active) {
   isHammerTargeting = Boolean(active);
   if (isHammerTargeting) {
     gameScreen.classList.add('hammer-mode');
     hammerBannerEl.classList.remove('hidden');
-    hammerBtn.classList.add('ring-2', 'ring-white');
+    hammerBtn.classList.add('booster-active');
   } else {
     gameScreen.classList.remove('hammer-mode');
     hammerBannerEl.classList.add('hidden');
-    hammerBtn.classList.remove('ring-2', 'ring-white');
+    hammerBtn.classList.remove('booster-active');
   }
+}
+
+function spawnHammerStrike(r, c, m) {
+  const strike = document.createElement('div');
+  strike.className = 'hammer-strike';
+  strike.style.left = `${(m.x0 + c * m.stepX + m.cellW / 2).toFixed(1)}px`;
+  strike.style.top = `${(m.y0 + r * m.stepY + m.cellH / 2).toFixed(1)}px`;
+  strike.innerHTML = '<i class="fa-solid fa-hammer"></i>';
+  floatingUiEl.appendChild(strike);
+  setTimeout(() => strike.remove(), 380);
 }
 
 function onBoardCellTapped(r, c) {
@@ -1368,43 +1950,92 @@ function onBoardCellTapped(r, c) {
     return;
   }
 
+  // Layout reads first (one batch), DOM writes after
+  const metrics = getBoardLayerMetrics();
+  const rectOf = getCellRectFn();
+
   captureUndoSnapshot();
   hammerCharges--;
   setHammerTargeting(false);
 
   const { clearedCells, defusedBombs } = applyHammerBlast(board, r, c);
-  sfx.hammer();
-  haptics.hammer();
-  if (defusedBombs > 0) {
-    setTimeout(() => sfx.defuse(), 90);
+  const rich = richFx();
+  const impactMs = rich ? 150 : 0;
+  if (rich) {
+    spawnHammerStrike(r, c, metrics);
   }
 
-  triggerBoardShake();
-
+  isClearing = true;
+  let lastCellDelay = 0;
   clearedCells.forEach(({ r: cr, c: cc, color }) => {
     const el = cellElements[cr][cc];
-    const rect = el.getBoundingClientRect();
-    particles.spawnCellParticles(rect, color.hex, 7);
+    const ring = Math.max(Math.abs(cr - r), Math.abs(cc - c));
+    const delay = impactMs + ring * 30;
+    lastCellDelay = Math.max(lastCellDelay, delay);
+    el.style.animationDelay = `${delay}ms`;
+    el.classList.add('clearing-cell');
+    el.textContent = '';
+    lastCellSignatures[cr][cc] = '';
+    lastCellBombs[cr][cc] = null;
+    const rect = rectOf(cr, cc);
+    particles.spawnFlash(rect, { delay: delay / 1000 });
+    particles.spawnShatter(rect, color.cls, color.hex, { delay: (delay + 50) / 1000, power: 1.25 });
+    if (typeof color.bomb === 'number') {
+      particles.spawnBurst(rect.left + rect.width / 2, rect.top + rect.height / 2, 'gold', 12, {
+        delay: (delay + 40) / 1000,
+        speed: 300,
+      });
+    }
   });
 
-  const points = clearedCells.length * 2 + defusedBombs * BOMB_DEFUSE_BONUS;
-  addScore(points);
+  const centerRect = rectOf(r, c);
+  const impact = () => {
+    sfx.hammer();
+    haptics.hammer();
+    if (defusedBombs > 0) {
+      setTimeout(() => sfx.defuse(), 90);
+    }
+    shakeBoard(true);
+    if (rich) {
+      particles.spawnRing(centerRect.left + centerRect.width / 2, centerRect.top + centerRect.height / 2, {
+        radius: centerRect.width * 3.2,
+        width: 6,
+        life: 0.42,
+        color: '#ffe08a',
+      });
+    }
+  };
+  if (impactMs > 0) {
+    setTimeout(impact, impactMs);
+  } else {
+    impact();
+  }
 
-  const anchorRect = cellElements[r][c].getBoundingClientRect();
-  const boardRect = boardContainerEl.getBoundingClientRect();
+  const points = clearedCells.length * 2 + defusedBombs * BOMB_DEFUSE_BONUS;
+  addScore(points, { big: true });
+
   showFloatingScore(
     defusedBombs > 0 ? `+${points} PALU DEFUSE!` : `+${points}`,
-    anchorRect.left - boardRect.left + anchorRect.width / 2,
-    anchorRect.top - boardRect.top,
-    true
+    metrics.x0 + c * metrics.stepX + metrics.cellW / 2,
+    metrics.y0 + r * metrics.stepY,
+    true,
+    metrics
   );
 
-  renderBoard(null);
-  renderTray(false);
   updateModeHUD();
   updateBoostersUI();
   persistCurrentState();
+
+  setPendingClear(() => {
+    isClearing = false;
+    renderBoard(null);
+    renderTray();
+  }, lastCellDelay + 230);
 }
+
+/* ---------------------------------------------------------------------------
+ * HUD feedback
+ * ------------------------------------------------------------------------- */
 
 function updateComboUI() {
   if (comboCount > 0) {
@@ -1412,10 +2043,15 @@ function updateComboUI() {
     comboBadgeEl.classList.remove('hidden');
     comboBadgeEl.classList.add('flex');
     if (comboCount !== lastComboDisplayed) {
-      comboBadgeEl.classList.remove('combo-pop');
-      requestAnimationFrame(() => {
-        comboBadgeEl.classList.add('combo-pop');
-      });
+      animateEl(
+        comboBadgeEl,
+        [
+          { transform: 'scale(0.7)' },
+          { transform: 'scale(1.18)', offset: 0.6 },
+          { transform: 'scale(1)' },
+        ],
+        { duration: 300, easing: 'ease-out' }
+      );
     }
 
     streakDotsEl.classList.remove('hidden');
@@ -1423,45 +2059,43 @@ function updateComboUI() {
     const remainingGrace = MAX_COMBO_GRACE_MOVES - movesSinceLastClear;
     const dots = streakDotsEl.children;
     for (let i = 0; i < 3; i++) {
-      dots[i].className =
-        i < remainingGrace
-          ? 'w-2 h-2 rounded-full bg-amber-400 transition-all'
-          : 'w-2 h-2 rounded-full bg-slate-600/60 transition-all';
+      dots[i].className = i < remainingGrace ? 'streak-dot' : 'streak-dot spent';
     }
   } else {
     comboBadgeEl.classList.add('hidden');
-    comboBadgeEl.classList.remove('flex', 'combo-pop');
+    comboBadgeEl.classList.remove('flex');
     streakDotsEl.classList.add('hidden');
     streakDotsEl.classList.remove('flex');
   }
   lastComboDisplayed = comboCount;
 }
 
-function showFloatingScore(text, x, y, isBig) {
+// `bounds` = getBoardLayerMetrics() read earlier in the frame, so clamping never forces a layout
+function showFloatingScore(text, x, y, isBig, bounds = null) {
+  const layerWidth = bounds ? bounds.layerWidth : boardContainerEl.clientWidth;
+  const layerHeight = bounds ? bounds.layerHeight : boardContainerEl.clientHeight;
   const el = document.createElement('div');
-  el.className = `score-float absolute font-extrabold pointer-events-none z-30 ${
-    isBig ? 'text-xl sm:text-2xl text-amber-300' : 'text-base text-white/90'
-  }`;
-  el.style.left = `${Math.min(Math.max(x, 48), boardContainerEl.clientWidth - 48)}px`;
-  el.style.top = `${Math.min(Math.max(y, 28), boardContainerEl.clientHeight - 28)}px`;
+  el.className = `score-float ${isBig ? 'text-2xl sm:text-3xl' : 'is-small text-base sm:text-lg'}`;
+  el.style.left = `${Math.min(Math.max(x, 48), layerWidth - 48)}px`;
+  el.style.top = `${Math.min(Math.max(y, 28), layerHeight - 28)}px`;
   el.textContent = text;
   floatingUiEl.appendChild(el);
-  setTimeout(() => el.remove(), 900);
+  setTimeout(() => el.remove(), 950);
 }
 
 function showAnnouncementBanner(lines, combo, isAllClear) {
   let label = '';
   let iconClass = 'fa-solid fa-bolt';
-  let gradient = 'from-yellow-300 via-amber-400 to-orange-500';
+  let style = BANNER_STYLES.gold;
 
   if (isAllClear) {
     label = 'PERFECT CLEAR! +300';
     iconClass = 'fa-solid fa-star';
-    gradient = 'from-emerald-300 via-cyan-300 to-blue-400';
+    style = BANNER_STYLES.aqua;
   } else if (combo >= 5) {
     label = `UNBELIEVABLE! COMBO x${combo}`;
     iconClass = 'fa-solid fa-fire-flame-curved';
-    gradient = 'from-fuchsia-400 via-pink-400 to-amber-300';
+    style = BANNER_STYLES.magenta;
   } else if (combo >= 2) {
     label = `COMBO x${combo}!`;
     iconClass = 'fa-solid fa-bolt';
@@ -1478,25 +2112,73 @@ function showAnnouncementBanner(lines, combo, isAllClear) {
     return;
   }
 
+  floatingUiEl.querySelectorAll('.combo-banner').forEach((el) => el.remove());
+
   const banner = document.createElement('div');
-  banner.className = `combo-banner absolute left-1/2 top-1/2 whitespace-nowrap text-2xl sm:text-3xl font-extrabold bg-gradient-to-b ${gradient} bg-clip-text text-transparent z-40 pointer-events-none flex items-center gap-2`;
+  banner.className = 'combo-banner';
+  banner.style.setProperty('--banner-top', style.top);
+  banner.style.setProperty('--banner-mid', style.mid);
+  banner.style.setProperty('--banner-bottom', style.bottom);
+  banner.style.setProperty('--banner-depth', style.depth);
+
+  const row = document.createElement('div');
+  row.className = 'banner-row';
 
   const iconEl = document.createElement('i');
-  iconEl.className = `${iconClass} text-amber-300 drop-shadow`;
-  const textEl = document.createElement('span');
-  textEl.textContent = label;
+  iconEl.className = `${iconClass} banner-icon`;
 
-  banner.appendChild(iconEl);
-  banner.appendChild(textEl);
+  // Extruded 3D lettering: dark outlined depth layer behind a glossy gradient face
+  const textWrap = document.createElement('span');
+  textWrap.className = 'banner-text';
+  const depthEl = document.createElement('span');
+  depthEl.className = 'banner-depth';
+  depthEl.setAttribute('aria-hidden', 'true');
+  depthEl.textContent = label;
+  const faceEl = document.createElement('span');
+  faceEl.className = 'banner-face';
+  faceEl.textContent = label;
+  textWrap.appendChild(depthEl);
+  textWrap.appendChild(faceEl);
+
+  row.appendChild(iconEl);
+  row.appendChild(textWrap);
+  banner.appendChild(row);
   floatingUiEl.appendChild(banner);
-  setTimeout(() => banner.remove(), 1050);
+  setTimeout(() => banner.remove(), 1150);
 }
 
-function updateBoostersUI() {
-  rerollCountEl.textContent = String(rerollCharges);
-  rotateCountEl.textContent = String(rotateCharges);
-  hammerCountEl.textContent = String(hammerCharges);
-  undoCountEl.textContent = String(undoCharges);
+function popBoosterBadge(el) {
+  animateEl(
+    el,
+    [
+      { transform: 'scale(1)' },
+      { transform: 'scale(1.7)', offset: 0.4 },
+      { transform: 'scale(1)' },
+    ],
+    { duration: 420, easing: 'ease-out' }
+  );
+  if (richFx()) {
+    const rect = el.getBoundingClientRect();
+    particles.spawnBurst(rect.left + rect.width / 2, rect.top + rect.height / 2, 'gold', 8, {
+      speed: 160,
+      size: 12,
+      life: 0.4,
+    });
+  }
+}
+
+function updateBoostersUI({ silent = false } = {}) {
+  const counts = [rerollCharges, rotateCharges, hammerCharges, undoCharges];
+  const countEls = [rerollCountEl, rotateCountEl, hammerCountEl, undoCountEl];
+  countEls.forEach((el, i) => {
+    el.textContent = String(counts[i]);
+  });
+  if (!silent && lastBoosterCounts) {
+    counts.forEach((n, i) => {
+      if (n > lastBoosterCounts[i]) popBoosterBadge(countEls[i]);
+    });
+  }
+  lastBoosterCounts = counts;
 
   rerollBtn.disabled = rerollCharges <= 0;
   rotateBtn.disabled = rotateCharges <= 0;
@@ -1504,10 +2186,41 @@ function updateBoostersUI() {
   undoBtn.disabled = undoCharges <= 0 || undoSnapshot === null;
 }
 
-function triggerGameOver(title, reason, iconClass = 'fa-solid fa-burst') {
+/* ---------------------------------------------------------------------------
+ * Game over & level clear sequences
+ * ------------------------------------------------------------------------- */
+
+function stampNewRecord() {
+  if (currentScreen !== 'game' || !isModalVisible(gameOverModal)) return;
+  // Un-hiding replays the stamp animation (the element was display:none)
+  newRecordBadgeEl.classList.remove('hidden');
+  sfx.allClear();
+  haptics.allClear();
+  if (richFx()) {
+    const rect = newRecordBadgeEl.getBoundingClientRect();
+    particles.spawnConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2, {
+      count: 60,
+      spread: 1.7,
+      speed: 720,
+    });
+  }
+}
+
+/**
+ * Game over: tray pieces shudder and dim, the board turns to stone in a wave from the top,
+ * then the modal springs in with a counting score (and a record stamp + confetti).
+ * Used by "no room", the Blitz timeout and a bomb explosion.
+ */
+function beginGameOver(title, reason, iconClass = 'fa-solid fa-burst') {
+  if (gameOverStarted || currentScreen !== 'game') return;
+  gameOverStarted = true;
+  gameOverQueued = true;
   isGameOver = true;
+  flushPendingClear();
+  cancelDragIfActive();
   setHammerTargeting(false);
   stopBlitzTimer();
+  updateModeHUD();
   persistCurrentState();
 
   sfx.gameOver();
@@ -1515,43 +2228,113 @@ function triggerGameOver(title, reason, iconClass = 'fa-solid fa-burst') {
 
   const best = updateBestScore(currentMode, score);
   bestScores[currentMode] = best;
+  const isNewRecord = score > 0 && score >= best;
 
   document.getElementById('game-over-icon').className = iconClass;
   document.getElementById('game-over-title').textContent = title;
   document.getElementById('game-over-reason').textContent = reason;
-  document.getElementById('modal-score').textContent = score.toLocaleString('id-ID');
-  document.getElementById('modal-best').textContent = best.toLocaleString('id-ID');
+  modalScoreEl.textContent = '0';
+  modalBestEl.textContent = best.toLocaleString('id-ID');
+  newRecordBadgeEl.classList.add('hidden');
 
-  const badge = document.getElementById('new-record-badge');
-  if (score > 0 && score >= best) {
-    badge.classList.remove('hidden');
-  } else {
-    badge.classList.add('hidden');
+  const rich = richFx();
+
+  slotEls.forEach((slotEl, i) => {
+    if (!trayPieces[i]) return;
+    slotEl.classList.remove(...TRAY_ANIM_CLASSES);
+    slotEl.style.animationDelay = '';
+    slotEl.classList.add('tray-dead');
+  });
+
+  let maxDelay = 0;
+  for (let r = 0; r < GRID_SIZE; r++) {
+    for (let c = 0; c < GRID_SIZE; c++) {
+      if (!board[r][c]) continue;
+      const el = cellElements[r][c];
+      const delay = rich ? r * 55 + c * 12 : 0;
+      el.style.setProperty('--petrify-delay', `${delay}ms`);
+      el.classList.add('petrify');
+      lastCellSignatures[r][c] = '';
+      maxDelay = Math.max(maxDelay, delay);
+    }
   }
 
-  setModalVisible(gameOverModal, true);
+  scheduleSequence(
+    () => {
+      if (currentScreen !== 'game' || !isGameOver) return;
+      setModalVisible(gameOverModal, true);
+      scheduleSequence(() => {
+        countUp(modalScoreEl, score, { duration: score > 0 ? 900 : 0 });
+        if (isNewRecord) {
+          scheduleSequence(stampNewRecord, score > 0 ? 950 : 150);
+        }
+      }, 260);
+    },
+    rich ? Math.min(maxDelay + 420, 1000) : 260
+  );
 }
 
 function checkGameOverState() {
+  if (gameOverStarted || gameOverQueued) return;
   const remainingPieces = trayPieces.filter((p) => p !== null);
   if (remainingPieces.length === 0) return;
 
   if (!hasAnyValidMove(board, remainingPieces)) {
     isGameOver = true;
+    gameOverQueued = true;
     persistCurrentState();
-    if (gameOverTimeoutId) clearTimeout(gameOverTimeoutId);
-    gameOverTimeoutId = setTimeout(() => {
-      gameOverTimeoutId = null;
+    scheduleSequence(() => {
       if (isGameOver && currentScreen === 'game') {
-        triggerGameOver(
+        beginGameOver(
           'TIDAK ADA RUANG!',
           'Tidak ada lagi balok yang muat di papan.',
           'fa-solid fa-burst'
         );
       }
-    }, 420);
+    }, 380);
   }
 }
+
+/**
+ * Stage cleared: the remaining blocks do a happy bounce wave and confetti pops,
+ * then the modal arrives with stars popping in one by one and a counting score.
+ */
+function celebrateLevelClear() {
+  const rich = richFx();
+  if (rich) {
+    const gridRect = boardGridEl.getBoundingClientRect(); // read before the class writes below
+    for (let r = 0; r < GRID_SIZE; r++) {
+      for (let c = 0; c < GRID_SIZE; c++) {
+        if (!board[r][c]) continue;
+        const el = cellElements[r][c];
+        el.style.animationDelay = `${c * 45 + r * 15}ms`;
+        el.classList.add('victory-bounce');
+        lastCellSignatures[r][c] = '';
+      }
+    }
+    particles.spawnConfetti(gridRect.left + gridRect.width * 0.15, gridRect.bottom, { count: 50 });
+    particles.spawnConfetti(gridRect.right - gridRect.width * 0.15, gridRect.bottom, {
+      count: 50,
+      delay: 0.12,
+    });
+  }
+
+  levelClearScoreEl.textContent = '0';
+  scheduleSequence(
+    () => {
+      if (currentScreen !== 'game' || !isLevelComplete) return;
+      setModalVisible(levelClearModal, true);
+      scheduleSequence(() => {
+        countUp(levelClearScoreEl, score, { duration: score > 0 ? 850 : 0 });
+      }, 300);
+    },
+    rich ? 750 : 250
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * Pause & stats
+ * ------------------------------------------------------------------------- */
 
 function openPauseModal() {
   if (currentScreen !== 'game' || isGameOver || isLevelComplete) return;
@@ -1584,18 +2367,23 @@ function openStatsModal() {
   setModalVisible(statsModal, true);
 }
 
-// Booster Buttons
+/* ---------------------------------------------------------------------------
+ * Booster buttons
+ * ------------------------------------------------------------------------- */
+
 rerollBtn.addEventListener('click', () => {
+  finishLandingNow();
   if (isClearing || isGameOver || isLevelComplete || isPaused || rerollCharges <= 0) return;
   setHammerTargeting(false);
   rerollCharges--;
   sfx.pickup();
   haptics.pickup();
   updateBoostersUI();
-  spawnNewTray(true);
+  spawnNewTray('flip');
 });
 
 rotateBtn.addEventListener('click', () => {
+  finishLandingNow();
   if (isClearing || isGameOver || isLevelComplete || isPaused || rotateCharges <= 0) return;
   if (!trayPieces.some((p) => p !== null)) return;
   setHammerTargeting(false);
@@ -1608,12 +2396,13 @@ rotateBtn.addEventListener('click', () => {
     }
   }
   updateBoostersUI();
-  renderTray(true);
+  renderTray('spin');
   persistCurrentState();
   checkGameOverState();
 });
 
 hammerBtn.addEventListener('click', () => {
+  finishLandingNow();
   if (isClearing || isGameOver || isLevelComplete || isPaused || hammerCharges <= 0) return;
   sfx.pickup();
   haptics.pickup();
@@ -1628,12 +2417,14 @@ hammerBannerEl.addEventListener('click', () => {
 });
 
 undoBtn.addEventListener('click', () => {
+  finishLandingNow();
   if (isClearing || isGameOver || isLevelComplete || isPaused || undoCharges <= 0 || !undoSnapshot) {
     return;
   }
   setHammerTargeting(false);
   undoCharges--;
 
+  const previousBoard = board;
   board = cloneBoard(undoSnapshot.board);
   trayPieces = cloneTrayPieces(undoSnapshot.trayPieces);
   score = undoSnapshot.score;
@@ -1647,17 +2438,35 @@ undoBtn.addEventListener('click', () => {
 
   sfx.pickup();
   haptics.pickup();
+  if (scoreRafId !== null) {
+    cancelAnimationFrame(scoreRafId);
+    scoreRafId = null;
+  }
   currentScoreEl.textContent = score.toLocaleString('id-ID');
   invalidateBoardDiffCache();
   renderBoard(null);
-  renderTray(false);
+
+  // Cells that come back (cleared lines, hammered blocks) pop in again
+  for (let r = 0; r < GRID_SIZE; r++) {
+    for (let c = 0; c < GRID_SIZE; c++) {
+      if (board[r][c] && !previousBoard[r][c]) {
+        cellElements[r][c].classList.add('cell-restore');
+        lastCellSignatures[r][c] = '';
+      }
+    }
+  }
+
+  renderTray('pop');
   updateComboUI();
   updateModeHUD();
   updateBoostersUI();
   persistCurrentState();
 });
 
-// Header, Menu & Modal Listeners
+/* ---------------------------------------------------------------------------
+ * Header, menu & modal listeners
+ * ------------------------------------------------------------------------- */
+
 document.getElementById('pause-btn').addEventListener('click', () => {
   sfx.pickup();
   haptics.pickup();
@@ -1709,6 +2518,14 @@ document.getElementById('setting-haptics-toggle').addEventListener('click', () =
   syncHapticsUI();
   sfx.pickup();
   if (settings.hapticsEnabled) haptics.pickup();
+});
+
+document.getElementById('setting-graphics-toggle').addEventListener('click', () => {
+  settings.graphics = settings.graphics === 'low' ? 'high' : 'low';
+  saveSettings(settings);
+  syncGraphicsUI();
+  sfx.pickup();
+  haptics.pickup();
 });
 
 document.getElementById('menu-stats-btn').addEventListener('click', () => {
@@ -1836,6 +2653,10 @@ function handleHardwareBack() {
   return false;
 }
 
+/* ---------------------------------------------------------------------------
+ * Boot
+ * ------------------------------------------------------------------------- */
+
 let hasBooted = false;
 function bootApp() {
   if (hasBooted && cellElements.length === GRID_SIZE) return;
@@ -1844,12 +2665,21 @@ function bootApp() {
   applyTheme(settings.theme);
   syncSoundUI();
   syncHapticsUI();
+  syncGraphicsUI();
   const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.1-beta';
   document.querySelectorAll('.app-version-label').forEach((el) => {
     el.textContent = `v${appVersion}`;
   });
+
+  // Procedural glossy 3D block art: board/tray skins (async) + particle atlas
+  particles.setAtlas(buildParticleAtlas(BLOCK_COLORS));
+  installBlockSkins(BLOCK_COLORS).catch(() => {
+    // Gradient fallbacks in main.css stay in place
+  });
+
   buildBoardDOM();
   showMainMenu();
+  onReducedMotionChange(syncGraphicsUI);
 
   setupNativeBridge({
     exitToastEl,
@@ -1875,6 +2705,6 @@ window.addEventListener('resize', () => {
   particles.resize();
   if (currentScreen === 'game') {
     cachedBoardMetrics = computeBoardMetrics();
-    renderTray(false);
+    renderTray();
   }
 });
