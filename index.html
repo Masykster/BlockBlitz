@@ -10,27 +10,45 @@
 </head>
 <body data-theme="classic" class="flex flex-col items-center justify-center select-none">
 
+    <!-- Ambient backdrop: drifting theme glows + floating glossy cubes (paused in-game) -->
+    <div id="ambient-bg" aria-hidden="true">
+        <div class="ambient-glow glow-a"></div>
+        <div class="ambient-glow glow-b"></div>
+        <div class="ambient-glow glow-c"></div>
+        <span class="ambient-cube jewel-block color-cyan" style="--x:6%;--y:9%;--s:38px;--o:.5;--d:8s;--delay:-2s;--r0:-14deg;--r1:6deg"></span>
+        <span class="ambient-cube jewel-block color-pink" style="--x:84%;--y:6%;--s:24px;--o:.35;--d:10s;--delay:-5s;--r0:10deg;--r1:-8deg"></span>
+        <span class="ambient-cube jewel-block color-yellow" style="--x:90%;--y:40%;--s:42px;--o:.45;--d:9s;--delay:-1s;--r0:-6deg;--r1:12deg"></span>
+        <span class="ambient-cube jewel-block color-green" style="--x:3%;--y:48%;--s:20px;--o:.3;--d:11s;--delay:-7s;--r0:8deg;--r1:-10deg"></span>
+        <span class="ambient-cube jewel-block color-purple" style="--x:12%;--y:82%;--s:34px;--o:.42;--d:8.5s;--delay:-4s;--r0:-10deg;--r1:9deg"></span>
+        <span class="ambient-cube jewel-block color-orange" style="--x:78%;--y:86%;--s:28px;--o:.38;--d:9.5s;--delay:-6s;--r0:12deg;--r1:-6deg"></span>
+        <span class="ambient-cube jewel-block color-blue" style="--x:46%;--y:3%;--s:18px;--o:.25;--d:12s;--delay:-3s;--r0:-8deg;--r1:14deg"></span>
+        <span class="ambient-cube jewel-block color-red" style="--x:52%;--y:93%;--s:22px;--o:.3;--d:10.5s;--delay:-8s;--r0:6deg;--r1:-12deg"></span>
+    </div>
+
     <!-- Particle FX Canvas -->
     <canvas id="fx-canvas"></canvas>
+
+    <!-- Light flash for big clears / explosions -->
+    <div id="fx-flash" aria-hidden="true"></div>
 
     <!-- =========================================================
          SCREEN 1: MAIN MENU
          ========================================================= -->
     <section id="main-menu-screen" class="w-full max-w-[440px] md:max-w-[760px] h-full flex flex-col justify-between py-2 px-3 z-10">
         <!-- Menu Header -->
-        <div class="flex items-center justify-between gap-3 pt-1">
+        <div class="enter-item flex items-center justify-between gap-3 pt-1" style="--enter-i:0;--enter-y:-14px">
             <div class="flex items-center gap-3">
-                <div class="w-11 h-11 rounded-2xl theme-panel border-2 flex items-center justify-center shadow-lg">
-                    <div class="grid grid-cols-2 gap-1 w-6 h-6">
-                        <span class="rounded-sm bg-rose-500"></span>
-                        <span class="rounded-sm bg-amber-400"></span>
-                        <span class="rounded-sm bg-cyan-400"></span>
-                        <span class="rounded-sm bg-emerald-400"></span>
+                <div class="w-12 h-12 rounded-2xl theme-panel border-2 flex items-center justify-center shadow-lg">
+                    <div class="grid grid-cols-2 gap-[3px] w-8 h-8">
+                        <span class="logo-cube jewel-block color-red" style="--i:0"></span>
+                        <span class="logo-cube jewel-block color-yellow" style="--i:1"></span>
+                        <span class="logo-cube jewel-block color-cyan" style="--i:3"></span>
+                        <span class="logo-cube jewel-block color-green" style="--i:2"></span>
                     </div>
                 </div>
                 <div>
-                    <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight leading-none text-white drop-shadow flex items-center gap-1.5">
-                        <span>Block<span class="text-amber-400">Blitz</span></span>
+                    <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight leading-none text-white flex items-center gap-1.5">
+                        <span class="title-3d">Block<span class="title-accent">Blitz</span></span>
                         <span class="px-1.5 py-0.5 rounded-md bg-amber-400/20 border border-amber-400/40 text-[10px] font-extrabold tracking-wider text-amber-300 uppercase">Beta</span>
                     </h1>
                     <p class="text-[11px] text-blue-200/75 font-medium mt-0.5">Puzzle Balok Offline</p>
@@ -49,14 +67,14 @@
 
         <!-- Mode Selector Grid -->
         <div class="flex-1 min-h-0 my-3 overflow-y-auto menu-scroll">
-            <div class="text-xs uppercase tracking-widest text-blue-200/70 font-bold mb-2 px-0.5">Pilih Mode Permainan</div>
+            <div class="enter-item text-xs uppercase tracking-widest text-blue-200/70 font-bold mb-2 px-0.5" style="--enter-i:1;--enter-y:10px">Pilih Mode Permainan</div>
             <div id="mode-cards-container" class="flex flex-col md:grid md:grid-cols-2 gap-2.5 pb-1">
                 <!-- Populated dynamically by main.js -->
             </div>
         </div>
 
         <!-- Footer Tip -->
-        <div class="text-center text-[11px] text-blue-200/60 pb-1">
+        <div class="enter-item text-center text-[11px] text-blue-200/60 pb-1" style="--enter-i:6;--enter-y:10px">
             <i class="fa-solid fa-mobile-screen mr-1"></i>
             100% Offline • <span class="app-version-label font-bold text-amber-300/90">v0.0.1-beta</span> • Progres otomatis tersimpan per mode
         </div>
@@ -68,7 +86,7 @@
     <section id="game-screen" class="hidden w-full h-full flex-col items-center justify-evenly md:justify-center gap-2 md:gap-4 py-1.5 px-3 sm:py-4 z-10">
 
         <!-- Top Header -->
-        <header class="w-full max-w-[420px] md:max-w-[760px] flex flex-col gap-2 z-10">
+        <header class="enter-item w-full max-w-[420px] md:max-w-[760px] flex flex-col gap-2 z-10" style="--enter-i:0;--enter-y:-18px">
             <div class="flex items-center justify-between gap-2 w-full">
                 <!-- Left: Pause + Best/Stage Pill -->
                 <div class="flex items-center gap-2">
@@ -97,7 +115,7 @@
 
             <!-- Symmetrical Dead-Center Score + Unified Status Strip -->
             <div class="flex flex-col items-center justify-center gap-1.5 w-full">
-                <div id="current-score-el" class="w-full text-center text-4xl sm:text-5xl font-extrabold tracking-tight text-white drop-shadow-[0_3px_3px_rgba(0,0,0,0.45)] transition-transform duration-150 leading-none">
+                <div id="current-score-el" class="score-3d w-full text-center text-4xl sm:text-5xl font-extrabold tracking-tight text-white leading-none">
                     0
                 </div>
 
@@ -116,9 +134,9 @@
 
                     <!-- Streak Decay Indicator -->
                     <div id="streak-dots" class="hidden items-center gap-1" title="Sisa langkah untuk menjaga Combo">
-                        <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-                        <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-                        <span class="w-2 h-2 rounded-full bg-amber-400"></span>
+                        <span class="streak-dot"></span>
+                        <span class="streak-dot"></span>
+                        <span class="streak-dot"></span>
                     </div>
                 </div>
             </div>
@@ -148,7 +166,7 @@
             <!-- Boosters + Open Borderless 3-Piece Tray -->
             <footer class="w-full md:w-[270px] md:h-[440px] flex flex-col md:justify-between gap-2.5 z-10">
                 <!-- 4-Booster Bar -->
-                <div class="grid grid-cols-4 md:grid-cols-2 gap-1.5 md:gap-2 w-full">
+                <div class="enter-item grid grid-cols-4 md:grid-cols-2 gap-1.5 md:gap-2 w-full" style="--enter-i:3;--enter-y:16px">
                     <button id="reroll-btn" type="button" class="btn-3d whitespace-nowrap flex items-center justify-center gap-1 bg-gradient-to-b from-indigo-500 to-indigo-700 border border-indigo-300/40 px-2 py-1.5 rounded-xl text-[11px] font-bold disabled:opacity-40 disabled:pointer-events-none">
                         <i class="fa-solid fa-dice text-indigo-100"></i>
                         <span>Acak</span>
@@ -257,6 +275,15 @@
                     <span id="setting-haptics-pill" class="px-3 py-1 rounded-full text-xs font-extrabold bg-emerald-500 text-white">ON</span>
                 </button>
 
+                <!-- Graphics Quality Toggle (Tinggi = full effects, Hemat = battery saver) -->
+                <button id="setting-graphics-toggle" type="button" class="w-full flex items-center justify-between bg-black/25 border border-white/10 rounded-2xl px-4 py-3">
+                    <span class="flex items-center gap-2.5 text-sm font-bold">
+                        <i class="fa-solid fa-wand-magic-sparkles text-fuchsia-300"></i>
+                        <span>Efek Grafis</span>
+                    </span>
+                    <span id="setting-graphics-pill" class="px-3 py-1 rounded-full text-xs font-extrabold bg-emerald-500 text-white">TINGGI</span>
+                </button>
+
                 <!-- Theme Selector -->
                 <div class="bg-black/25 border border-white/10 rounded-2xl p-3.5">
                     <div class="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-blue-200/80 mb-2.5">
@@ -332,8 +359,10 @@
     <!-- Adventure Level Complete Modal -->
     <div id="level-clear-modal" class="modal-backdrop fixed inset-0 bg-black/75 z-50 hidden items-center justify-center p-4">
         <div class="modal-card theme-panel border-4 rounded-3xl max-w-sm w-full p-6 text-center shadow-2xl">
-            <div class="w-16 h-16 mx-auto mb-3 rounded-2xl bg-emerald-500/20 border-2 border-emerald-400/50 flex items-center justify-center text-emerald-300 text-3xl shadow-lg">
-                <i class="fa-solid fa-star"></i>
+            <div id="level-stars" class="stars-play h-16 mb-3 flex items-end justify-center gap-2.5 text-3xl" aria-hidden="true">
+                <i class="fa-solid fa-star level-star"></i>
+                <i class="fa-solid fa-star level-star level-star-big"></i>
+                <i class="fa-solid fa-star level-star"></i>
             </div>
             <h2 id="level-clear-title" class="text-3xl font-extrabold text-white tracking-wide">STAGE SELESAI!</h2>
             <p id="level-clear-subtitle" class="text-sm text-emerald-200/85 mt-1 mb-5">Target level berhasil dicapai!</p>
@@ -374,7 +403,7 @@
                     <i class="fa-solid fa-crown text-amber-400 text-base"></i>
                     <span class="text-xs uppercase tracking-wider text-amber-300/80 font-bold">Rekor Mode:</span>
                     <span id="modal-best" class="text-lg font-extrabold text-amber-400">0</span>
-                    <span id="new-record-badge" class="hidden bg-amber-400 text-black text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase">Baru!</span>
+                    <span id="new-record-badge" class="record-stamp hidden inline-block bg-amber-400 text-black text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase shadow-md">Baru!</span>
                 </div>
             </div>
 

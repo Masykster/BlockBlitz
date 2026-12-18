@@ -11,8 +11,24 @@ Versi aplikasi mobile offline dari **BlockBlitz** (dibangun dari `BlockBlitz.htm
   3. **Time Blitz**: Balapan 90 detik dengan bonus `+3 detik × jumlah baris` tiap pembersihan garis (maks 120 detik).
   4. **Petualangan**: Stage bertahap dengan papan rintangan awal dan target baris per level.
 - **4 Booster Taktis**: *Acak Balok*, *Putar*, *Palu 3×3* (hancurkan area 3×3 di papan), dan *Undo* (kembalikan 1 langkah terakhir).
-- **Pengaturan & Statistik Offline**: Toggle Suara, toggle Getaran Haptics, **3 Tema Warna** (*Biru Galaksi*, *Neon Gelap*, *Hutan Zamrud*), serta catatan statistik pemain.
+- **Pengaturan & Statistik Offline**: Toggle Suara, toggle Getaran Haptics, **Efek Grafis** (*Tinggi* / *Hemat*), **3 Tema Warna** (*Biru Galaksi*, *Neon Gelap*, *Hutan Zamrud*), serta catatan statistik pemain.
 - **Fullscreen Status Bar & Performa Smooth**: Drag proxy murni GPU (`translate3d`), *immersive sticky* status bar Android, *safe-area* notch/punch-hole, dan tombol Back bertingkat (*Pause → Main Menu → Double-tap keluar*).
+
+## Visual, Animasi & Transisi
+- **Blok Glossy 3D**: Tiap warna blok digambar sekali secara prosedural di `<canvas>` saat aplikasi dibuka (`src/game/blockSkins.js`). Blok punya dinding tebal, bevel 4 sisi, kilap specular, glint, dan rim light, lalu dipakai sebagai tekstur CSS (blob URL). Tidak ada file gambar tambahan, dan biaya per frame nol. Nama kelas `color-*` tidak berubah, sehingga save lama tetap valid.
+- **Papan fisik**: Bingkai dua warna dengan bibir bawah, soket sel yang cekung, dan bayangan kontak blok. Latar belakang punya *grain* halus anti-banding dan cahaya ambient yang melayang. Di menu ada kubus 3D yang mengambang; animasinya dijeda saat bermain.
+- **Partikel kanvas** (`src/game/particles.js`): Blok pecah menjadi serpihan bertekstur yang berputar 3D, disertai kilatan putih, spark, gelombang kejut, confetti, dan debu saat mendarat. Gerak dihitung berbasis waktu (sama cepat di layar 60/120 Hz), memakai *object pool*, dan jumlah partikel dibatasi.
+- **Animasi gameplay**:
+  - Piece terangkat dan sedikit miring mengikuti gerak jari, lalu meluncur mulus ke slotnya.
+  - Saat mendarat, blok memantul (squash) bergelombang.
+  - Baris yang akan pecah tampak "bermuatan".
+  - Beam menyapu dari posisi piece, diikuti guncangan papan dan flash layar untuk clear besar.
+  - Banner combo memakai teks timbul 3D.
+  - Palu diayun menghantam tepat di sel yang diketuk, dan bom tampil sebagai bola 3D dengan sumbu menyala.
+- **Transisi layar & modal**: Menu ↔ game dengan animasi keluar-masuk bertahap. Papan "naik" dalam 3D, blok di papan berjatuhan masuk, dan modal muncul dengan efek spring.
+  - *Game over*: blok di papan berubah menjadi batu bergelombang, skor naik bertahap, dan rekor baru diberi cap "BARU!" + confetti.
+  - *Stage selesai*: blok memantul, bintang muncul satu per satu, dan confetti.
+- **Efek Grafis Hemat & aksesibilitas**: Mode *Hemat* mematikan latar animasi, kemiringan piece, flash, dan efek berat lainnya, serta mengurangi partikel menjadi ±40%. Preferensi sistem *Hapus animasi* (`prefers-reduced-motion`) juga dihormati.
 
 ---
 

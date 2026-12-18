@@ -1,10 +1,11 @@
-import { GAME_MODES, STORAGE_KEYS, THEMES } from './constants.js';
+import { GAME_MODES, GRAPHICS_OPTIONS, STORAGE_KEYS, THEMES } from './constants.js';
 import { validateSavedGameState } from './logic.js';
 
 const DEFAULT_SETTINGS = {
   soundEnabled: true,
   hapticsEnabled: true,
   theme: 'classic',
+  graphics: 'high',
 };
 
 const DEFAULT_BEST_SCORES = {
@@ -61,6 +62,8 @@ export function loadSettings() {
     soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
     hapticsEnabled: typeof parsed.hapticsEnabled === 'boolean' ? parsed.hapticsEnabled : true,
     theme: typeof parsed.theme === 'string' && THEMES[parsed.theme] ? parsed.theme : 'classic',
+    graphics:
+      typeof parsed.graphics === 'string' && GRAPHICS_OPTIONS[parsed.graphics] ? parsed.graphics : 'high',
   };
   memorySettings = clean;
   return { ...clean };
@@ -71,6 +74,7 @@ export function saveSettings(settings) {
     soundEnabled: Boolean(settings.soundEnabled),
     hapticsEnabled: Boolean(settings.hapticsEnabled),
     theme: THEMES[settings.theme] ? settings.theme : 'classic',
+    graphics: GRAPHICS_OPTIONS[settings.graphics] ? settings.graphics : 'high',
   };
   memorySettings = clean;
   safeSetItem(STORAGE_KEYS.SETTINGS, JSON.stringify(clean));

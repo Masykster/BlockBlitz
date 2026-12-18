@@ -72,6 +72,12 @@ export const THEMES = {
   },
 };
 
+// "Efek Grafis" setting: 'high' = full effects, 'low' = battery saver for weak phones
+export const GRAPHICS_OPTIONS = {
+  high: { id: 'high', label: 'TINGGI' },
+  low: { id: 'low', label: 'HEMAT' },
+};
+
 export const STORAGE_KEYS = {
   LEGACY_BEST_SCORE: 'blockblast_best_score',
   BEST_SCORES: 'blockblitz_best_scores_v2',
